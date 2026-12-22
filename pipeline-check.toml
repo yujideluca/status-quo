@@ -1,7 +1,7 @@
 # Initial scope baseline: retain the template's 1200-second gate limit.
 # Limit changes require Giovanni's decision and a DESIGN.md decision-log row.
 projeto = "Status Quo"
-aviso_a = 0.8
+aviso_a = 0.8            # share of a limit that warns: there is still time to act before the limit is reached
 [gate]
 command = "tools/quality_gate.sh"
 required = true
@@ -12,7 +12,7 @@ build_files = []
 [[fitness]]
 id = "gate-segundos"
 kind = "gate_seconds"
-limit = 1200
+limit = 1200  # a slow gate gets skipped
 [github]
 repo = "yujideluca/status-quo"
 branch = "main"
