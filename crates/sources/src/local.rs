@@ -67,7 +67,8 @@ impl LocalState {
         before - self.ledger.records.len()
     }
 
-    /// Whether a transcript that still exists has complete lines the collector has not read.
+    /// Whether a transcript that still exists and could be read has complete lines the collector
+    /// has not read yet. An unreadable one does not count: `<provider>-logs` reports it.
     pub fn has_backlog(&self) -> bool {
         self.cursors
             .iter()
@@ -216,6 +217,8 @@ impl LocalState {
                     changed |= result.bytes > 0;
                 }
                 Err(_) => {
+                    // Its logs entry reports it; it must not hold a rebuild open for good.
+                    cursor.backlog = false;
                     errors
                         .entry(cursor.parser.provider.clone())
                         .or_default()

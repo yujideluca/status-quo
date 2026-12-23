@@ -387,3 +387,51 @@ fn an_unfinished_last_line_is_not_backlog() {
     assert!(!cursor.backlog);
     assert_eq!(cursor.deferred, 1);
 }
+
+// REQ SQ-57: what the pass budget never reached is still backlog.
+#[test]
+fn transcripts_beyond_the_pass_budget_are_backlog() {
+    let scratch = Scratch::new("sq-budget");
+    // Nine transcripts of exactly 2 MiB, the most one pass takes from each: eight fill the 16 MiB.
+    let line = format!("{{\"type\":\"other\"}}{}\n", " ".repeat(1024 - 17));
+    let mut state = LocalState::default();
+    for n in 0..9 {
+        let path = scratch.join(format!("{n}.jsonl"));
+        std::fs::write(&path, line.repeat(2048)).unwrap();
+        state.cursors.insert(
+            path.to_string_lossy().into(),
+            Cursor::new("claude", &n.to_string()),
+        );
+    }
+    let mut snapshot = sq_core::Snapshot::default();
+    state.poll(&mut snapshot, 0);
+    assert!(state.has_backlog(), "the ninth was not reached");
+    state.poll(&mut snapshot, 0);
+    assert!(!state.has_backlog());
+}
+
+// REQ SQ-57: neither a deleted nor an unreadable transcript holds a rebuild open.
+#[test]
+fn deleted_and_unreadable_transcripts_are_not_backlog() {
+    let scratch = Scratch::new("sq-gone");
+    let mut state = LocalState::default();
+    let mut behind = Cursor::new("claude", "s");
+    behind.backlog = true;
+    let gone = scratch.join("gone.jsonl").to_string_lossy().to_string();
+    state.cursors.insert(gone, behind.clone());
+    assert!(!state.has_backlog(), "deleted");
+    // A folder in a transcript's place opens or reads with an error on every system.
+    let broken = scratch.join("broken.jsonl");
+    std::fs::create_dir(&broken).unwrap();
+    std::fs::write(broken.join("x"), "x").unwrap();
+    state.cursors.clear();
+    state
+        .cursors
+        .insert(broken.to_string_lossy().into(), behind);
+    let mut snapshot = sq_core::Snapshot::default();
+    state.poll(&mut snapshot, 0);
+    assert!(snapshot.health["claude-logs"]
+        .message
+        .contains("1 unreadable"));
+    assert!(!state.has_backlog(), "unreadable");
+}

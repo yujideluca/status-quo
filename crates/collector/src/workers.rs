@@ -1158,11 +1158,15 @@ fn persist(
             .map(|error| format!("Save local checkpoint: {error}"));
         saves.dirty = saves.checkpoint_error.is_some();
     }
+    report_saves(snapshot, saves);
     let current = snapshot.read().map(|s| s.clone());
     if let Ok(mut current) = current {
         if current.revision != saves.revision {
             // Memory event bodies are reconstructed from the declared source, never persisted here.
             current.memory.clear();
+            // This text reaches the disk only if the write succeeds, and then only the
+            // checkpoint can still be unsaved: the last save of a run has no later one to say so.
+            note_storage(&mut current, &[&saves.checkpoint_error]);
             saves.snapshot_error = match atomic_json(&root.join("snapshot.json"), &current) {
                 Ok(()) => {
                     saves.revision = current.revision;
@@ -1174,26 +1178,42 @@ fn persist(
     }
     report_saves(snapshot, saves);
 }
-/// The "storage" entry exists exactly while one of the two files could not be saved. Its removal
-/// changes the snapshot once; an unchanged entry or an absent one costs no revision.
+/// The "storage" entry exists exactly while one of the two files could not be saved.
+fn note_storage(snapshot: &mut Snapshot, errors: &[&Option<String>]) {
+    let failures: Vec<&str> = errors.iter().filter_map(|error| error.as_deref()).collect();
+    if failures.is_empty() {
+        snapshot.health.remove("storage");
+    } else {
+        snapshot.health.insert(
+            "storage".into(),
+            Health {
+                state: SourceState::Error,
+                message: failures.join("; "),
+                ..Health::default()
+            },
+        );
+    }
+}
+/// Ending the notice changes the snapshot once; an unchanged or absent entry costs no revision.
 fn report_saves(snapshot: &RwLock<Snapshot>, saves: &Saves) {
-    let failures: Vec<&str> = [&saves.checkpoint_error, &saves.snapshot_error]
-        .into_iter()
-        .filter_map(|error| error.as_deref())
-        .collect();
     update(snapshot, |s| {
-        if failures.is_empty() {
-            s.health.remove("storage");
-        } else {
-            s.health.insert(
-                "storage".into(),
-                Health {
-                    state: SourceState::Error,
-                    message: failures.join("; "),
-                    ..Health::default()
-                },
-            );
-        }
+        note_storage(s, &[&saves.checkpoint_error, &saves.snapshot_error])
+    });
+}
+/// A checkpoint that cannot be used stops all saving and rebuilding here: the sessions entry says
+/// why, and no loaded notice may claim that either is still being verified.
+fn refuse_checkpoint(snapshot: &RwLock<Snapshot>, message: String) {
+    update(snapshot, |s| {
+        s.health.remove("storage");
+        s.health.remove("migration");
+        s.health.insert(
+            "sessions".into(),
+            Health {
+                state: SourceState::Error,
+                message,
+                ..Health::default()
+            },
+        );
     });
 }
 fn local(store: Arc<Store>, snapshot: Arc<RwLock<Snapshot>>, stop: Arc<AtomicBool>) {
@@ -1201,35 +1221,14 @@ fn local(store: Arc<Store>, snapshot: Arc<RwLock<Snapshot>>, stop: Arc<AtomicBoo
     let mut state: LocalState = if path.exists() {
         match read_json(&path) {
             Ok(state) => state,
-            Err(error) => {
-                update(&snapshot, |s| {
-                    s.health.insert(
-                        "sessions".into(),
-                        Health {
-                            state: SourceState::Error,
-                            message: error,
-                            ..Health::default()
-                        },
-                    );
-                });
-                return;
-            }
+            Err(error) => return refuse_checkpoint(&snapshot, error),
         }
     } else {
         LocalState::default()
     };
     if state.version > LocalState::VERSION {
-        update(&snapshot, |s| {
-            s.health.insert(
-                "sessions".into(),
-                Health {
-                    state: SourceState::Error,
-                    message: "Unsupported local checkpoint; original retained".into(),
-                    ..Health::default()
-                },
-            );
-        });
-        return;
+        let message = "Unsupported local checkpoint; original retained";
+        return refuse_checkpoint(&snapshot, message.into());
     }
     let upgraded = state.version < LocalState::VERSION;
     let rebuilt = state.upgrade();
@@ -1936,6 +1935,9 @@ mod tests {
         assert!(snapshot.read().unwrap().health.contains_key("storage"));
         save(&root);
         assert!(!snapshot.read().unwrap().health.contains_key("storage"));
+        // The very write that succeeded already says so: a stop may follow it.
+        let first: Snapshot = read_json(&root.join("snapshot.json")).unwrap();
+        assert!(!first.health.contains_key("storage"));
         save(&root);
         let settled = snapshot.read().unwrap().revision;
         let written = std::fs::metadata(root.join("snapshot.json"))
@@ -1954,12 +1956,9 @@ mod tests {
         assert!(!saved.health.contains_key("storage"));
     }
 
-    // REQ SQ-57: after a restart the real worker ends both notices once saving works.
-    #[test]
-    fn restarted_worker_ends_old_storage_and_migration_notices() {
-        let scratch = root("notices");
-        let root = scratch.to_path_buf();
-        let store = Arc::new(Store::new(root.clone()).unwrap());
+    /// A store in `root` that reads the transcripts under `root` only.
+    fn private_store(root: &std::path::Path) -> Arc<Store> {
+        let store = Arc::new(Store::new(root.to_path_buf()).unwrap());
         let mut config = Config::default();
         config.sources.claude = root.join("claude").to_string_lossy().into();
         config.sources.codex = root.join("codex").to_string_lossy().into();
@@ -1967,6 +1966,11 @@ mod tests {
         store
             .configure(0, ConfigAction::Replace(Box::new(config)))
             .unwrap();
+        store
+    }
+
+    /// A snapshot as the collector loads it, with both notices of the previous run.
+    fn loaded_notices() -> Snapshot {
         let mut loaded = Snapshot {
             revision: 7,
             ..Default::default()
@@ -1981,42 +1985,111 @@ mod tests {
                 },
             );
         }
-        let run = |loaded: &Snapshot| {
-            let snapshot = Arc::new(RwLock::new(loaded.clone()));
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker = {
-                let (store, snapshot, stop) = (store.clone(), snapshot.clone(), stop.clone());
-                thread::spawn(move || local(store, snapshot, stop))
-            };
-            let began = Instant::now();
-            while !snapshot.read().unwrap().health.contains_key("sessions")
-                && began.elapsed() < Duration::from_secs(10)
-            {
-                thread::sleep(Duration::from_millis(10));
-            }
-            stop.store(true, Ordering::Release);
-            worker.join().unwrap();
-            let seen = snapshot.read().unwrap().clone();
-            seen
+        loaded
+    }
+
+    /// Runs the real local worker until its first pass, then stops it.
+    fn one_run(store: &Arc<Store>) -> Snapshot {
+        let snapshot = Arc::new(RwLock::new(loaded_notices()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (store, snapshot, stop) = (store.clone(), snapshot.clone(), stop.clone());
+            thread::spawn(move || local(store, snapshot, stop))
         };
+        let began = Instant::now();
+        while !snapshot.read().unwrap().health.contains_key("sessions")
+            && began.elapsed() < Duration::from_secs(10)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        let seen = snapshot.read().unwrap().clone();
+        seen
+    }
+
+    fn saved_snapshot(root: &std::path::Path) -> Snapshot {
+        read_json(&root.join("snapshot.json")).unwrap()
+    }
+
+    // REQ SQ-57: after a restart the real worker ends both notices once saving works.
+    #[test]
+    fn restarted_worker_ends_old_storage_and_migration_notices() {
+        let scratch = root("notices");
+        let root = scratch.to_path_buf();
+        let store = private_store(&root);
         // More transcript than one pass reads: the rebuild is not over, so its notice stays.
         std::fs::create_dir_all(root.join("claude/projects/p")).unwrap();
         let transcript = root.join("claude/projects/p/s.jsonl");
         std::fs::write(&transcript, "{\"type\":\"other\"}\n".repeat(300_000)).unwrap();
-        assert_eq!(run(&loaded).health["migration"].state, SourceState::Loading);
+        assert_eq!(
+            one_run(&store).health["migration"].state,
+            SourceState::Loading
+        );
         std::fs::remove_file(&transcript).unwrap();
         std::fs::remove_file(root.join("local.json")).unwrap();
         std::fs::remove_file(root.join("snapshot.json")).unwrap();
         // Saving still fails: a folder stands where snapshot.json belongs.
         std::fs::create_dir(root.join("snapshot.json")).unwrap();
-        let failing = run(&loaded);
+        let failing = one_run(&store);
         assert_eq!(failing.health["storage"].state, SourceState::Error);
         assert!(!failing.health.contains_key("migration"));
         std::fs::remove_dir(root.join("snapshot.json")).unwrap();
-        let healed = run(&loaded);
+        let healed = one_run(&store);
         assert!(!healed.health.contains_key("storage"));
         assert!(!healed.health.contains_key("migration"));
-        assert!(root.join("local.json").exists());
+        // The run was too short for a second save: the only file written must already be right.
+        assert!(!saved_snapshot(&root).health.contains_key("storage"));
+
+        // A current checkpoint and nothing new to read: the old notice alone forces the write.
+        let checkpoint = root.join("local.json");
+        let mut padded = std::fs::read(&checkpoint).unwrap();
+        padded.extend_from_slice(b"\n\n");
+        std::fs::write(&checkpoint, &padded).unwrap();
+        assert!(!one_run(&store).health.contains_key("storage"));
+        assert_ne!(std::fs::read(&checkpoint).unwrap(), padded, "not written");
+        assert!(!saved_snapshot(&root).health.contains_key("storage"));
+    }
+
+    // REQ SQ-57: a rebuild is not over while the transcripts cannot even be listed.
+    #[cfg(unix)]
+    #[test]
+    fn failed_discovery_keeps_the_migration_notice() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = root("notices-discovery");
+        let root = scratch.to_path_buf();
+        let store = private_store(&root);
+        let locked = root.join("claude/projects/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let mode = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+        mode(0o000).unwrap();
+        let seen = one_run(&store);
+        mode(0o700).unwrap();
+        assert_eq!(seen.health["sessions"].state, SourceState::Error);
+        assert!(seen.health.contains_key("migration"));
+    }
+
+    // REQ SQ-57: a refused checkpoint saves and rebuilds nothing, so no notice says it does.
+    #[test]
+    fn refused_checkpoint_drops_both_notices() {
+        let scratch = root("notices-refused");
+        let root = scratch.to_path_buf();
+        let store = private_store(&root);
+        let newer = LocalState {
+            version: LocalState::VERSION + 1,
+            ..LocalState::default()
+        };
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(root.join("local.json"), "{torn").unwrap();
+            } else {
+                atomic_json(&root.join("local.json"), &newer).unwrap();
+            }
+            let seen = one_run(&store);
+            assert_eq!(seen.health["sessions"].state, SourceState::Error);
+            assert!(!seen.health.contains_key("storage"));
+            assert!(!seen.health.contains_key("migration"));
+        }
     }
 
     // REQ SQ-57: the success of one state file never hides the failure of the other.
@@ -2046,9 +2119,16 @@ mod tests {
         let checkpoint = save(false).unwrap();
         assert!(checkpoint.contains("Save local checkpoint"));
         assert!(!checkpoint.contains("Save snapshot"));
+        // Settle, so the next save finds the snapshot on disk as current as the one in memory.
+        save(false);
         std::fs::remove_dir(root.join("local.json")).unwrap();
+        assert_eq!(save(false), None);
+        // Only the checkpoint healed, and no later save may come: the file must say so too.
+        let on_disk: Snapshot = read_json(&root.join("snapshot.json")).unwrap();
+        assert!(!on_disk.health.contains_key("storage"));
         std::fs::remove_file(root.join("snapshot.json")).unwrap();
         std::fs::create_dir(root.join("snapshot.json")).unwrap();
+        snapshot.write().unwrap().revision += 1;
         let other = save(false).unwrap();
         assert!(!other.contains("Save local checkpoint"));
         assert!(other.contains("Save snapshot"));
