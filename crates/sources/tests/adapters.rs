@@ -386,6 +386,11 @@ fn an_unfinished_last_line_is_not_backlog() {
     cursor.poll(&path, &mut ledger, 1024).unwrap();
     assert!(!cursor.backlog);
     assert_eq!(cursor.deferred, 1);
+    // A pass without budget marks even a transcript that was read to its end.
+    std::fs::write(&path, "{\"type\":\"other\"}\n{\"type\":\"other\"}\n").unwrap();
+    cursor.backlog = true;
+    cursor.poll(&path, &mut ledger, 1024).unwrap();
+    assert!(!cursor.backlog, "nothing is left to read");
 }
 
 // REQ SQ-57: what the pass budget never reached is still backlog.

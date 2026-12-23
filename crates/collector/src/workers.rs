@@ -1313,10 +1313,7 @@ fn local(store: Arc<Store>, snapshot: Arc<RwLock<Snapshot>>, stop: Arc<AtomicBoo
                     }
                     None
                 }
-                Err(error) => {
-                    discovered = false;
-                    Some(error)
-                }
+                Err(error) => Some(error),
             }
         } else {
             None
