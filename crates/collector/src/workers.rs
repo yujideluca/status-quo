@@ -1203,7 +1203,7 @@ fn local(store: Arc<Store>, snapshot: Arc<RwLock<Snapshot>>, stop: Arc<AtomicBoo
     } else {
         LocalState::default()
     };
-    if state.version > 2 {
+    if state.version > LocalState::VERSION {
         update(&snapshot, |s| {
             s.health.insert(
                 "sessions".into(),
@@ -1216,11 +1216,11 @@ fn local(store: Arc<Store>, snapshot: Arc<RwLock<Snapshot>>, stop: Arc<AtomicBoo
         });
         return;
     }
-    let upgraded = state.version < 2;
+    let upgraded = state.version < LocalState::VERSION;
     let rebuilt = state.upgrade();
     if upgraded && rebuilt > 0 {
         update(&snapshot, |s| {
-            s.health.insert("migration".into(),Health{state:SourceState::Loading,message:format!("Rebuilding {rebuilt} derived Codex token observations from original transcripts for checkpoint version2; Claude observations retained"),..Health::default()});
+            s.health.insert("migration".into(),Health{state:SourceState::Loading,message:format!("Rebuilding {rebuilt} derived Codex token observations from original transcripts for checkpoint version {}; Claude observations retained", LocalState::VERSION),..Health::default()});
         });
     }
     let mut sources = SourceConfig::default();
@@ -1816,6 +1816,74 @@ mod tests {
         assert!(saved.contains("live-session"));
         assert!(!saved.contains("never retain this prompt"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // REQ SQ-55: the real worker loads, discovers and saves across restarts.
+    #[test]
+    fn restarted_local_worker_keeps_its_reading_positions() {
+        let scratch = root("cursors");
+        let root = scratch.to_path_buf();
+        let store = Arc::new(Store::new(root.clone()).unwrap());
+        let mut config = Config::default();
+        config.sources.claude = root.join("claude").to_string_lossy().into();
+        config.sources.codex = root.join("codex").to_string_lossy().into();
+        config.sources.progress = String::new();
+        store
+            .configure(0, ConfigAction::Replace(Box::new(config)))
+            .unwrap();
+        std::fs::create_dir_all(root.join("claude/projects/p")).unwrap();
+        let transcript = root.join("claude/projects/p/s.jsonl");
+        // Rewriting keeps the file and its length, so the project name shown after a start
+        // tells whether that start read the old lines again.
+        let rewrite = |project: &str| {
+            let line = serde_json::json!({"type":"user","sessionId":"s",
+                "cwd":format!("/w/{project}"),"timestamp":"2099-01-01T00:00:00Z"});
+            std::fs::write(&transcript, format!("{line}\n")).unwrap();
+        };
+        let start = || {
+            let snapshot = Arc::new(RwLock::new(Snapshot::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker = {
+                let (store, snapshot, stop) = (store.clone(), snapshot.clone(), stop.clone());
+                thread::spawn(move || local(store, snapshot, stop))
+            };
+            let began = Instant::now();
+            while !snapshot.read().unwrap().health.contains_key("sessions")
+                && !worker.is_finished()
+                && began.elapsed() < Duration::from_secs(10)
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            stop.store(true, Ordering::Release);
+            worker.join().unwrap();
+            let seen = snapshot.read().unwrap().clone();
+            seen
+        };
+        let checkpoint = root.join("local.json");
+        let saved = || -> serde_json::Value { read_json(&checkpoint).unwrap() };
+        let set_version = |version: u32| {
+            let mut value = saved();
+            value["version"] = version.into();
+            atomic_json(&checkpoint, &value).unwrap();
+        };
+
+        rewrite("first");
+        assert_eq!(start().sessions[0].project, "first");
+        rewrite("again");
+        assert_eq!(start().sessions[0].project, "first", "read again");
+        assert_eq!(saved()["version"], LocalState::VERSION);
+
+        // A version 2 file, as releases up to 0.1.6 wrote it: read again once, then never.
+        set_version(2);
+        assert_eq!(start().sessions[0].project, "again");
+        assert_eq!(saved()["version"], LocalState::VERSION);
+        rewrite("third");
+        assert_eq!(start().sessions[0].project, "again", "upgraded twice");
+
+        set_version(LocalState::VERSION + 1);
+        let newer = std::fs::read(&checkpoint).unwrap();
+        assert_eq!(start().health["sessions"].state, SourceState::Error);
+        assert_eq!(std::fs::read(&checkpoint).unwrap(), newer);
     }
 
     // REQ SQ-36: a tool that is not installed has no evidence folder, and that is not a fault.

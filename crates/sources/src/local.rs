@@ -48,18 +48,22 @@ const MAX_DEPTH: usize = 5;
 const MAX_FILES: usize = 100_000;
 const MAX_FOLDERS: usize = 2_000_000;
 impl LocalState {
+    /// The one version of the saved checkpoint: loading, upgrading and saving agree on it.
+    pub const VERSION: u32 = 3;
+
     /// Version 2 rebuilt the derived Codex observations whose old sequence identities could
     /// collide. Version 3 reads every transcript again from the start, once, so sessions that
     /// were read before task lists were understood get their progress (SQ-38); Claude token
     /// records are deduplicated by identity, so they are not counted twice.
+    /// Only this sets `version`; `discover` must not, or the next start upgrades again (SQ-55).
     pub fn upgrade(&mut self) -> usize {
-        if self.version >= 3 {
+        if self.version >= Self::VERSION {
             return 0;
         }
         let before = self.ledger.records.len();
         self.ledger.records.retain(|_, r| r.provider != "codex");
         self.cursors.clear();
-        self.version = 3;
+        self.version = Self::VERSION;
         before - self.ledger.records.len()
     }
 
@@ -160,7 +164,6 @@ impl LocalState {
                 }
             }
         }
-        self.version = 2;
         Ok(discovered)
     }
     pub fn poll(&mut self, snapshot: &mut Snapshot, now: i64) -> bool {

@@ -84,3 +84,21 @@ fn legacy_default_progress_folder_is_cleared_on_load_and_other_choices_are_kept(
         assert_eq!(loaded.revision, 3);
     }
 }
+// REQ SQ-56: a busy month passes the old limit of 32 MiB; an absurd size is still refused.
+#[test]
+fn large_state_is_saved_and_an_absurd_one_refused() {
+    let dir = root();
+    let path = dir.join("local.json");
+    let big = "x".repeat(33 * 1024 * 1024);
+    atomic_json(&path, &big).unwrap();
+    assert_eq!(read_json::<String>(&path).unwrap(), big);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(129 * 1024 * 1024)
+        .unwrap();
+    assert!(read_json::<String>(&path)
+        .unwrap_err()
+        .contains("size limit"));
+}

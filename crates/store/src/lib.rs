@@ -71,7 +71,11 @@ pub mod private {
 }
 use private::PrivateOpen;
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-const MAX_FILE: u64 = 32 * 1024 * 1024;
+/// A configuration handed in from outside. Larger is a mistake or an attack.
+const MAX_IMPORT: u64 = 32 * 1024 * 1024;
+/// Our own state files. The checkpoint holds 30 days of token records, about 260 bytes each: a busy
+/// month reached 32 MiB, and a refused save makes the next start read everything again (SQ-56).
+const MAX_FILE: u64 = 128 * 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedConfig {
     pub revision: u64,
@@ -134,7 +138,7 @@ impl Store {
         Ok(next)
     }
     pub fn import(&self, revision: u64, bytes: &[u8]) -> Result<SavedConfig, String> {
-        if bytes.len() as u64 > MAX_FILE {
+        if bytes.len() as u64 > MAX_IMPORT {
             return Err("Configuration import exceeds size limit".into());
         }
         let config: Config = serde_json::from_slice(bytes)
@@ -150,7 +154,8 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     if file.metadata().map_err(|e| e.to_string())?.len() > MAX_FILE {
         return Err(format!("{} exceeds state size limit", path.display()));
     }
-    serde_json::from_reader(file).map_err(|e| {
+    // Buffered: straight from the file, serde_json asks the system for every single byte.
+    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| {
         format!(
             "Invalid state in {}: {e}; original retained",
             path.display()

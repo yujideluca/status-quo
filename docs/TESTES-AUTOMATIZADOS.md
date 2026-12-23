@@ -13,6 +13,7 @@ The inherited template record described another repository and is replaced here.
 | View models, SQ-5, SQ-8, SQ-18 | `crates/widgets/tests/models.rs` | Missing quota is not zero; stale known values survive; children group by project and explicit state |
 | Persistence, SQ-12, SQ-17 | `crates/store/tests/durable.rs` | Concurrent readers observe complete JSON; stale writers cannot overwrite valid settings; malformed originals survive |
 | Source records, SQ-4, SQ-7..11, SQ-24 | `crates/sources/tests/adapters.rs` | Partial writes retry, rotated files deduplicate, cumulative totals use correct cache semantics, event schemas reject malformed input without transmitting prompts |
+| Saved reading positions, SQ-55 | `crates/collector/src/workers.rs` (`restarted_local_worker_keeps_its_reading_positions`) | The real worker, started repeatedly on one state folder, does not read old lines again; an older checkpoint is read again once; a newer one is refused and unchanged |
 | Transport, SQ-13 | `crates/collector/tests/transport.rs` | Independent clients see one configuration, conflicting revisions fail, oversized frames are closed |
 | Tray, SQ-1..3, SQ-16 | `crates/tray/tests/layout.rs` | Narrow packing preserves identity; hidden/detached instances do not consume tray slots; cancel/invalid import preserves configuration |
 | Architecture, SQ-14, SQ-24 | `tools/rust_architecture.rs` | Planted GUI dependency, grouped IO import and unsafe/FFI defects fail the detector |

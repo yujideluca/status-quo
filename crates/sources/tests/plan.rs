@@ -126,7 +126,7 @@ fn old_saved_state_is_read_again_once() {
     );
     state.upgrade();
     assert!(state.cursors.is_empty());
-    assert_eq!(state.version, 3);
+    assert_eq!(state.version, LocalState::VERSION);
     state.cursors.insert("keep".into(), state_cursor());
     state.upgrade();
     assert_eq!(state.cursors.len(), 1, "a current state is not reset again");
