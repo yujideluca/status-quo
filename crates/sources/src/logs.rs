@@ -16,6 +16,10 @@ pub struct Cursor {
     pub deferred: u64,
     pub modified: i64,
     pub discarding: bool,
+    /// Complete lines are still unread. `deferred` also counts an unfinished last line, which a
+    /// stopped session can leave behind for good.
+    #[serde(default)]
+    pub backlog: bool,
     #[serde(default)]
     pub rejection_reasons: std::collections::BTreeMap<String, u64>,
 }
@@ -37,6 +41,7 @@ impl Cursor {
             deferred: 0,
             modified: 0,
             discarding: false,
+            backlog: false,
             rejection_reasons: std::collections::BTreeMap::new(),
         }
     }
@@ -69,8 +74,10 @@ impl Cursor {
         }
         if metadata.len() == self.offset {
             self.deferred = 0;
+            self.backlog = false;
             return Ok(result);
         }
+        let mut unfinished_line = false;
         let mut reader = BufReader::new(file);
         reader
             .seek(SeekFrom::Start(self.offset))
@@ -88,6 +95,7 @@ impl Cursor {
             let complete = line.last() == Some(&b'\n');
             if !complete && count <= MAX_LINE && !self.discarding {
                 result.deferred = 1;
+                unfinished_line = true;
                 break;
             }
             self.offset += count as u64;
@@ -124,6 +132,7 @@ impl Cursor {
             result.deferred = result.deferred.max(1);
         }
         self.deferred = result.deferred;
+        self.backlog = !unfinished_line && self.offset < metadata.len();
         self.modified = metadata
             .modified()
             .ok()

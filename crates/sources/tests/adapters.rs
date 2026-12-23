@@ -2,6 +2,7 @@
 mod scratch;
 use scratch::Scratch;
 use serde_json::json;
+use sq_core::TokenLedger;
 use sq_sources::*;
 #[test] // REQ SQ-5 SQ-6: primary is not necessarily the five-hour window.
 fn account_windows_keep_durations_model_labels_and_unknowns() {
@@ -370,4 +371,19 @@ fn set_modified(path: &std::path::Path, time: std::time::SystemTime) {
         .open(path)
         .and_then(|file| file.set_modified(time))
         .unwrap_or_else(|e| panic!("set modified time of {}: {e}", path.display()));
+}
+
+// REQ SQ-57: a rebuild is over when only an unfinished last line is left to read.
+#[test]
+fn an_unfinished_last_line_is_not_backlog() {
+    let scratch = Scratch::new("sq-backlog");
+    let path = scratch.join("s.jsonl");
+    std::fs::write(&path, "{\"type\":\"other\"}\n{\"type\":\"other\"}\n{\"half").unwrap();
+    let mut ledger = TokenLedger::default();
+    let mut cursor = Cursor::new("claude", "s");
+    cursor.poll(&path, &mut ledger, 1).unwrap();
+    assert!(cursor.backlog, "the budget stopped the reading");
+    cursor.poll(&path, &mut ledger, 1024).unwrap();
+    assert!(!cursor.backlog);
+    assert_eq!(cursor.deferred, 1);
 }

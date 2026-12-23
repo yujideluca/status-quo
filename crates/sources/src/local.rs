@@ -67,6 +67,13 @@ impl LocalState {
         before - self.ledger.records.len()
     }
 
+    /// Whether a transcript that still exists has complete lines the collector has not read.
+    pub fn has_backlog(&self) -> bool {
+        self.cursors
+            .iter()
+            .any(|(path, cursor)| cursor.backlog && Path::new(path).exists())
+    }
+
     pub fn discover(&mut self, config: &SourceConfig, now: i64) -> Result<usize, String> {
         self.discover_bounded(config, now, MAX_FILES, MAX_FOLDERS)
     }
@@ -196,6 +203,7 @@ impl LocalState {
             let cursor = self.cursors.get_mut(&key).expect("known cursor");
             if remaining == 0 {
                 cursor.deferred = 1;
+                cursor.backlog = true;
                 continue;
             }
             match cursor.poll(
